@@ -43,3 +43,9 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# This repository only hosts the iOS build of the simple edition
+/android/
+/test/
+/README.md
+/analysis_options.yaml
