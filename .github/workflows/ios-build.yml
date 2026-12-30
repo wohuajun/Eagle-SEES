@@ -1,0 +1,176 @@
+name: Build iOS (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "签名导出方式（仅配置了签名 Secrets 时生效）"
+        required: true
+        default: "app-store"
+        type: choice
+        options:
+          - app-store
+          - ad-hoc
+          - development
+          - enterprise
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios:
+    name: Build iOS (Simple)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      EXPORT_METHOD: ${{ github.event.inputs.export_method || 'app-store' }}
+      # 签名相关 Secrets（未配置时只编译未签名 Runner.app）
+      APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_PROFILE_NAME: ${{ secrets.APPLE_PROFILE_NAME }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.8"
+          channel: stable
+          cache: true
+
+      - name: Show Flutter / Xcode versions
+        shell: bash
+        run: |
+          flutter --version
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install dependencies
+        shell: bash
+        run: flutter pub get
+
+      # ---------- 未配置签名 Secrets：编译未签名 App（仅验证编译） ----------
+      - name: Build unsigned iOS app (no codesign)
+        if: env.APPLE_CERTIFICATE_BASE64 == ''
+        shell: bash
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned Runner.app
+        if: env.APPLE_CERTIFICATE_BASE64 == ''
+        shell: bash
+        run: |
+          mkdir -p build/ios/artifact
+          ditto -c -k --sequesterRsrc --keepParent build/ios/iphoneos/Runner.app \
+            "build/ios/artifact/3rdEye-simple-ios-unsigned.zip"
+
+      - name: Upload unsigned iOS app
+        if: env.APPLE_CERTIFICATE_BASE64 == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3rdEye-simple-ios-unsigned
+          path: build/ios/artifact/3rdEye-simple-ios-unsigned.zip
+          if-no-files-found: error
+
+      # ---------- 已配置签名 Secrets：导入证书/描述文件并导出 IPA ----------
+      - name: Import signing certificate and provisioning profile
+        if: env.APPLE_CERTIFICATE_BASE64 != ''
+        shell: bash
+        env:
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}-ci-keychain
+        run: |
+          set -euo pipefail
+          CERT_PATH="$RUNNER_TEMP/distribution.p12"
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | openssl base64 -d > "$CERT_PATH"
+          printf '%s' "$APPLE_PROVISIONING_PROFILE_BASE64" | openssl base64 -d > "$PROFILE_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -lut 3600 build.keychain
+          security import "$CERT_PATH" -k build.keychain \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" build.keychain
+          security list-keychain -d user -s build.keychain
+
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          PROFILE_NAME_IN_FILE=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+          echo "Installed provisioning profile: $PROFILE_NAME_IN_FILE ($PROFILE_UUID)"
+          if [ "$PROFILE_NAME_IN_FILE" != "$APPLE_PROFILE_NAME" ]; then
+            echo "::warning::APPLE_PROFILE_NAME ($APPLE_PROFILE_NAME) != profile Name in file ($PROFILE_NAME_IN_FILE)"
+          fi
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+      - name: Configure manual signing in Xcode project
+        if: env.APPLE_CERTIFICATE_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+
+          team = os.environ["APPLE_TEAM_ID"]
+          profile = os.environ["APPLE_PROFILE_NAME"]
+          path = "ios/Runner.xcodeproj/project.pbxproj"
+          with open(path, encoding="utf-8") as f:
+              text = f.read()
+
+          # 只修改 Runner 主 Target 的构建配置（RunnerTests 使用带 .RunnerTests 的 Bundle ID，不会命中）
+          marker = "PRODUCT_BUNDLE_IDENTIFIER = com.weco.edviaConfig;"
+          replacement = (
+              marker
+              + "\n\t\t\t\tCODE_SIGN_STYLE = Manual;"
+              + '\n\t\t\t\tDEVELOPMENT_TEAM = "%s";' % team
+              + '\n\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "%s";' % profile
+          )
+
+          def patch(match):
+              block = match.group(0)
+              if marker not in block or "DEVELOPMENT_TEAM" in block:
+                  return block
+              return block.replace(marker, replacement)
+
+          new_text, count = re.subn(
+              r"isa = XCBuildConfiguration;.*?\n\t\t\};",
+              patch,
+              text,
+              flags=re.S,
+          )
+          if new_text == text or count == 0 or "DEVELOPMENT_TEAM" not in new_text:
+              raise SystemExit("Failed to patch signing settings in project.pbxproj")
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(new_text)
+          print("Patched project.pbxproj: CODE_SIGN_STYLE=Manual, DEVELOPMENT_TEAM, PROVISIONING_PROFILE_SPECIFIER")
+          PY
+
+      - name: Build signed IPA
+        if: env.APPLE_CERTIFICATE_BASE64 != ''
+        shell: bash
+        run: flutter build ipa --release --export-method="$EXPORT_METHOD"
+
+      - name: Upload signed IPA
+        if: env.APPLE_CERTIFICATE_BASE64 != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3rdEye-simple-ios-ipa
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
+
+      - name: Clean up temporary keychain
+        if: always() && env.APPLE_CERTIFICATE_BASE64 != ''
+        shell: bash
+        run: security delete-keychain build.keychain || true
